@@ -134,6 +134,7 @@ game_root/
 ├── pfx/               # Wine prefix (auto-created by umu-launcher)
 └── run/
     ├── merged/        # Overlay mount point (single)
+    ├── steam-base/    # Bind view of steam_game_dir for `steam-wrap` (mounted into it)
     ├── mount.json     # State of a manual `gta-mo mount` (daemon pid, mount id)
     └── profiles/
         ├── <slug>/    # Per-profile state (saves, configs, logs)
@@ -545,7 +546,8 @@ gta-mo ctl which models/player.dff         # who wins that file
 ```
 gta-mo launch [--dry-run] [--debug] [--discover] [--clean] [--profile <name>] [--no-auto-discover] [--preload <off|prefix|full>] [--preload-yes] [--prefix-ram|--no-prefix-ram]
 gta-mo preload [--preload <off|prefix|full>] [--full] [--yes]  # warm the page cache without launching
-gta-mo steam [launch flags...]        # same flags, but re-execs inside a user/mount namespace (for Steam)
+gta-mo steam [launch flags...]        # legacy non-Steam entry (gta-mo runs umu), namespaced re-exec
+gta-mo steam-wrap [flags...] %command%  # mount-only: overlays the real game dir, Steam runs Proton
 gta-mo mount [--temp] [--dry-run] [--profile <name>]   # mount the overlay without launching the game
 gta-mo unmount [--capture <mod>] [--discard]           # stop the mount daemon (capture/discard a temp upper)
 gta-mo status [--json]                                 # show the current manual mount, if any
@@ -698,16 +700,74 @@ gta-mo completions fish > gta-mo.fish
 
 ## Steam integration
 
-`gta-mo` must run **natively on the host**: it mounts `fuse-overlayfs` and then
+There are two ways to start a game from Steam, depending on **who runs
+Proton**:
+
+- **`steam-wrap` (recommended, Steam manages Proton).** `gta-mo` only mounts
+  the overlay and then executes Steam's `%command%`; Proton, the Wine prefix
+  (`compatdata`) and the Steam runtime stay under Steam's control, so the
+  Steam overlay attaches to the game.
+- **`steam` (legacy, `gta-mo` runs `umu-launcher`).** Only for non-Steam
+  entries where you want `gta-mo` to own Proton too.
+
+### `steam-wrap`: mount only, Steam executes
+
+1. Configure the real game directory Steam runs from (the directory that
+   contains the executable). It can be set globally as `steam_game_dir` in
+   `config.toml`; when empty it falls back to `game_root/base` (handy to try
+   the mode with a standalone GTA SA copy):
+
+   ```toml
+   game_root = "/home/user/SAMT/GTA4"
+   steam_game_dir = "/storage/lab-hdd/Steam/steamapps/common/Grand Theft Auto IV/GTAIV"
+   ```
+
+2. In Steam, open the game's **Properties**:
+   - **Compatibility**: select the Proton version you want to use.
+   - **Launch Options**:
+     ```
+     gta-mo steam-wrap --profile <perfil> %command%
+     ```
+     Add any launch flags after `steam-wrap` (e.g. `--debug`,
+     `--deps-enable`).
+
+3. Launch from Steam. `gta-mo` resolves the profile, bind-mounts the real game
+   dir as the vanilla lower layer, mounts the overlay **on top of that same
+   directory** and then runs `%command%` as-is. When the game exits, the
+   overlay and the bind are torn down.
+
+The overlay must be mounted on the exact path Steam executes (`steam_game_dir`),
+which is why the mode overlays the real install instead of `run/merged`. The
+vanilla files come from a bind of the same directory, so **no clean copy is
+needed** and Steam updates are picked up automatically; keep the game closed
+(overlay unmounted) while Steam verifies or updates files.
+
+Because Steam owns Proton, the Wine prefix is `steamapps/compatdata/<appid>/pfx`
+and writes outside the game directory (e.g. saves in `Documents`) are **not**
+isolated per profile. Writes inside the game directory still land in the
+profile's `upper/`, so mods and PortableGTA-style user files remain per
+profile.
+
+`steam-wrap` re-execs itself inside `unshare -m -U --map-root-user` (resolved
+from `$GTA_MO_UNSHARE` or `PATH`). Steam's `LD_PRELOAD`/`LD_LIBRARY_PATH` are
+stripped from `gta-mo`/`fuse-overlayfs` (so they use the system libraries) and
+restored only for the exec'd game. Since euid is 0 inside that namespace, it
+forks a child that enters a nested user namespace mapping the real user and
+drops privileges before **exec'ing** `%command%`; the child process *is* Proton,
+so Steam's stop/cancel signals reach the game directly while the overlay mount
+stays visible.
+
+To try it with a standalone GTA SA (not a Steam game), add it as a non-Steam
+game with the real `gta_sa.exe` as **Target**, force a Proton compatibility
+tool, and use the same `steam-wrap` Launch Options.
+
+### `steam`: non-Steam entries that use `umu-launcher`
+
+`gta-mo` must run **natively on the host** here: it mounts `fuse-overlayfs` and
 spawns its own container via `umu-launcher`. Do not force a Steam Play /
 Steam Linux Runtime compatibility tool on the entry, or Steam will execute
 `gta-mo` inside `pressure-vessel`, where neither the binary nor its
 dependencies exist (`Failed to execute child process ?gta-mo?`).
-
-The built-in `gta-mo steam` subcommand performs the user/mount namespace
-dance required by Steam.
-
-To integrate with Steam:
 
 1. In Steam: **Add a Non-Steam Game**.
 2. Set **Target** to the absolute path of the `gta-mo` binary.
@@ -716,18 +776,14 @@ To integrate with Steam:
 5. In **Launch Options** put `steam` plus any extra flags
    (`steam --debug --profile vanilla`, ...).
 
-`gta-mo steam` re-execs itself inside a fresh user/mount namespace
-(`unshare -m -U --map-root-user`). It resolves `unshare` from `$GTA_MO_UNSHARE`
-or `PATH`.
-
 Why the namespace is required: on NixOS the Steam client runs inside a
 bubblewrap sandbox with its **own user namespace**, where uid 0 is not
 mapped. The kernel therefore ignores the setuid bit of `fusermount3`, and
 `fuse-overlayfs` fails to mount with `Operation not permitted`. Inside a
 fresh namespace where the user is root, `fuse-overlayfs` mounts directly
 (uid 0 in that namespace is the same host user, so file ownership is
-unchanged). The subcommand also clears `LD_PRELOAD`/`LD_LIBRARY_PATH`, which
-Steam populates with `gameoverlayrenderer.so`.
+unchanged). This subcommand clears `LD_PRELOAD`/`LD_LIBRARY_PATH`, which
+Steam populates with `gameoverlayrenderer.so` and which break `umu-run`.
 
 `umu-launcher` refuses to run as root, so `gta-mo steam` passes
 `GTA_MO_DROP_UID`/`GTA_MO_DROP_GID` (the real user). When running with
@@ -735,8 +791,9 @@ euid 0, `gta-mo` forks a child that enters a nested user namespace mapping
 that uid and drops privileges before launching `umu-run`, keeping the
 overlay mount from the parent.
 
-Note: the game process is started by `umu-launcher`, not by Steam, so the
-Steam overlay will not attach to the game window.
+Note: in this legacy mode the game process is started by `umu-launcher`, not
+by Steam, so the Steam overlay will not attach to the game window. Use
+`steam-wrap` when you want Steam to own Proton.
 
 ## Options
 

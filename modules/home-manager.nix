@@ -15,8 +15,23 @@ let
       };
       proton_path = lib.mkOption {
         type = lib.types.str;
-        description = "Path to the Proton compatibility tool directory.";
+        default = "";
+        description = ''
+          Path to the Proton compatibility tool directory used by the built-in
+          `umu-run` launch path. Not needed (leave empty) when Steam manages
+          Proton through `steam-wrap`.
+        '';
         example = "/home/user/.steam/root/compatibilitytools.d/GE-Proton11-1";
+      };
+      steam_game_dir = lib.mkOption {
+        type = lib.types.str;
+        default = "";
+        description = ''
+          Real game directory that Steam executes. `steam-wrap` mounts the
+          overlay on top of it (using a bind of the same as the vanilla lower
+          layer). Defaults to `game_root/base` when empty.
+        '';
+        example = "/storage/lab-hdd/Steam/steamapps/common/Grand Theft Auto IV/GTAIV";
       };
     };
   };
@@ -51,14 +66,17 @@ in {
       type = settingsType;
       default = { };
       description = ''
-        Configuration for gta-mo. Required fields: `game_root` and `proton_path`.
-        Any other fields from Config are accepted (game_id, game_exe, etc.).
+        Configuration for gta-mo. The only required field is `game_root`; add
+        `proton_path` for the `umu-run` path or `steam_game_dir` for
+        Steam-managed Proton (`steam-wrap`). Any other fields from Config are
+        accepted (game_id, game_exe, etc.).
         Written to `~/.config/gta-mo/config.toml`.
       '';
       example = lib.literalExpression ''
         {
           game_root = "/home/user/Games/GTA_SA";
           proton_path = "/home/user/.steam/root/compatibilitytools.d/GE-Proton11-1";
+          # steam_game_dir = "/storage/lab-hdd/Steam/steamapps/common/Grand Theft Auto IV/GTAIV";
           game_id = "umu-gtasa";
           game_exe = "gta_sa.exe";
           proton_use_wined3d = false;

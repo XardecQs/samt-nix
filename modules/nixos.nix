@@ -10,7 +10,10 @@ let
     # For declarative management, use the Home Manager module instead.
 
     game_root = "/home/user/Games/GTA_SA"
+    # Only needed for the built-in `umu-run` path; ignored by `steam-wrap`.
     proton_path = "/home/user/.steam/root/compatibilitytools.d/GE-Proton11-1"
+    # Real game dir Steam executes (Steam manages Proton); e.g.:
+    # steam_game_dir = "/storage/lab-hdd/Steam/steamapps/common/Grand Theft Auto IV/GTAIV"
 
     # Optional settings (defaults shown):
     #

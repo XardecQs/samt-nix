@@ -40,6 +40,8 @@ enum Command {
     Preload(PreloadArgs),
     #[command(about = "Launch from Steam (re-execs inside a user/mount namespace)")]
     Steam(LaunchArgs),
+    #[command(about = "Mount the overlay and exe Steam's %command% (Steam manages Proton)")]
+    SteamWrap(SteamWrapArgs),
     #[command(about = "Mount the overlay without launching the game (kept alive by a daemon)")]
     Mount(MountArgs),
     #[command(about = "Unmount a manual overlay, optionally capturing/discarding its upper")]
@@ -53,6 +55,21 @@ enum Command {
     Prefix(PrefixArgs),
     #[command(about = "Manage mods, profiles, groups and dependencies")]
     Ctl(CtlArgs),
+}
+
+/// `steam-wrap` for Steam Launch Options: `<flags> %command%`.
+#[derive(Args)]
+struct SteamWrapArgs {
+    #[command(flatten)]
+    launch: LaunchArgs,
+
+    #[arg(
+        value_name = "COMMAND",
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        help = "Steam's %command% (must be the last thing on the command line)"
+    )]
+    command: Vec<std::ffi::OsString>,
 }
 
 #[derive(Args)]
@@ -841,6 +858,7 @@ fn main() {
         Command::Launch(args) => cmd_launch(args, profile.as_deref(), redact),
         Command::Preload(args) => cmd_preload(args, profile.as_deref()),
         Command::Steam(args) => cmd_steam(args, profile.as_deref(), redact),
+        Command::SteamWrap(args) => cmd_steam_wrap(args, profile.as_deref(), redact),
         Command::Mount(args) => cmd_mount(args, profile.as_deref()),
         Command::Unmount(args) => cmd_unmount(args),
         Command::Status { json } => cmd_status(json),
@@ -871,27 +889,7 @@ fn cmd_launch(args: LaunchArgs, profile: Option<&str>, redact: bool) -> anyhow::
         println!("=== GTA SA Mod Organizer ===");
     }
 
-    let opts = LaunchOptions {
-        dry_run: args.dry_run,
-        debug: args.debug,
-        discover: args.discover,
-        clean: args.clean,
-        auto_discover: !args.no_auto_discover,
-        profile: profile.map(String::from),
-        deps_enable: args.deps_enable,
-        deps_ignore: args.deps_ignore,
-        preload: args
-            .preload
-            .as_deref()
-            .map(|v| gta_mo_core::preload::PreloadMode::parse(Some(v))),
-        preload_yes: args.preload_yes,
-        prefix_ram: args.optimize.prefix_ram(),
-        prefix_ram_proton: args.optimize.prefix_ram_proton(),
-        preload_proton: args.optimize.preload_proton(),
-        preload_steamrt: args.optimize.preload_steamrt(),
-        preload_umu: args.optimize.preload_umu(),
-        redact,
-    };
+    let opts = launch_options(&args, profile, redact);
 
     let result = LaunchEngine::run(&opts, |msg| println!("{msg}"))?;
 
@@ -1096,49 +1094,65 @@ fn confirm(prompt: &str) -> bool {
     )
 }
 
-fn cmd_steam(args: LaunchArgs, profile: Option<&str>, redact: bool) -> anyhow::Result<()> {
-    if std::env::var_os("GTA_MO_STEAM_NS").is_some() {
-        return cmd_launch(args, profile, redact);
+/// Builds the `LaunchOptions` shared by `launch` and `steam-wrap`.
+fn launch_options(args: &LaunchArgs, profile: Option<&str>, redact: bool) -> LaunchOptions {
+    LaunchOptions {
+        dry_run: args.dry_run,
+        debug: args.debug,
+        discover: args.discover,
+        clean: args.clean,
+        auto_discover: !args.no_auto_discover,
+        profile: profile.map(String::from),
+        deps_enable: args.deps_enable,
+        deps_ignore: args.deps_ignore,
+        preload: args
+            .preload
+            .as_deref()
+            .map(|v| gta_mo_core::preload::PreloadMode::parse(Some(v))),
+        preload_yes: args.preload_yes,
+        prefix_ram: args.optimize.prefix_ram(),
+        prefix_ram_proton: args.optimize.prefix_ram_proton(),
+        preload_proton: args.optimize.preload_proton(),
+        preload_steamrt: args.optimize.preload_steamrt(),
+        preload_umu: args.optimize.preload_umu(),
+        redact,
     }
+}
 
-    let unshare = std::env::var("GTA_MO_UNSHARE")
-        .ok()
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.exists())
-        .or_else(|| which::which("unshare").ok())
-        .ok_or_else(|| anyhow::anyhow!("No se encontró 'unshare'. Defínelo con GTA_MO_UNSHARE."))?;
-
-    let uid = unsafe { libc::geteuid() };
-    let gid = unsafe { libc::getegid() };
-
-    let mut steam_args = Vec::<std::ffi::OsString>::new();
+/// Flags forwarded to the namespaced re-exec (`gta-mo <sub> ...`).
+fn forwarded_launch_flags(
+    args: &LaunchArgs,
+    profile: Option<&str>,
+    redact: bool,
+) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::<std::ffi::OsString>::new();
     if args.dry_run {
-        steam_args.push("--dry-run".into());
+        out.push("--dry-run".into());
     }
     if args.debug {
-        steam_args.push("--debug".into());
+        out.push("--debug".into());
     }
     if args.discover {
-        steam_args.push("--discover".into());
+        out.push("--discover".into());
     }
     if args.clean {
-        steam_args.push("--clean".into());
+        out.push("--clean".into());
     }
     if args.deps_enable {
-        steam_args.push("--deps-enable".into());
+        out.push("--deps-enable".into());
     }
     if args.deps_ignore {
-        steam_args.push("--deps-ignore".into());
+        out.push("--deps-ignore".into());
     }
     if args.no_auto_discover {
-        steam_args.push("--no-auto-discover".into());
+        out.push("--no-auto-discover".into());
     }
     if let Some(p) = &args.preload {
-        steam_args.push("--preload".into());
-        steam_args.push(p.into());
+        out.push("--preload".into());
+        out.push(p.into());
     }
     if args.preload_yes {
-        steam_args.push("--preload-yes".into());
+        out.push("--preload-yes".into());
     }
     for (on, off, flag) in [
         (
@@ -1168,19 +1182,47 @@ fn cmd_steam(args: LaunchArgs, profile: Option<&str>, redact: bool) -> anyhow::R
         ),
     ] {
         if on {
-            steam_args.push(flag.into());
+            out.push(flag.into());
         } else if off {
-            steam_args.push(format!("--no-{}", &flag[2..]).into());
+            out.push(format!("--no-{}", &flag[2..]).into());
         }
     }
     if let Some(p) = profile {
-        steam_args.push("--profile".into());
-        steam_args.push(p.into());
+        out.push("--profile".into());
+        out.push(p.into());
     }
     if redact {
-        steam_args.push("--redact".into());
+        out.push("--redact".into());
     }
+    out
+}
 
+fn find_unshare() -> anyhow::Result<std::path::PathBuf> {
+    std::env::var("GTA_MO_UNSHARE")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| which::which("unshare").ok())
+        .ok_or_else(|| anyhow::anyhow!("No se encontró 'unshare'. Defínelo con GTA_MO_UNSHARE."))
+}
+
+/// Re-execs `gta-mo <subcommand>` inside `unshare -m -U --map-root-user`, with
+/// the forwarded launch flags and, optionally, a trailing command after `--`.
+///
+/// `clear_ld` strips Steam's loader variables (`LD_PRELOAD`/`LD_LIBRARY_PATH`)
+/// so `gta-mo`, `unshare` and `fuse-overlayfs` run with the system libraries.
+/// `restore_ld_for_child` saves them into `GTA_MO_STEAM_LD_*` so the exec'd
+/// game (Proton) gets Steam's original environment back.
+fn run_in_namespace(
+    subcommand: &str,
+    forwarded: Vec<std::ffi::OsString>,
+    command: &[std::ffi::OsString],
+    clear_ld: bool,
+    restore_ld_for_child: bool,
+) -> anyhow::Result<()> {
+    let unshare = find_unshare()?;
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
     let self_exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("No se pudo resolver el binario gta-mo: {e}"))?;
 
@@ -1189,11 +1231,25 @@ fn cmd_steam(args: LaunchArgs, profile: Option<&str>, redact: bool) -> anyhow::R
         .arg("-U")
         .arg("--map-root-user")
         .arg(&self_exe)
-        .arg("steam")
-        .args(&steam_args)
-        .env("GTA_MO_STEAM_NS", "1")
-        .env_remove("LD_PRELOAD")
-        .env_remove("LD_LIBRARY_PATH");
+        .arg(subcommand)
+        .args(&forwarded);
+    if !command.is_empty() {
+        cmd.arg("--").args(command);
+    }
+    cmd.env("GTA_MO_STEAM_NS", "1");
+    if clear_ld {
+        if restore_ld_for_child {
+            for key in ["LD_PRELOAD", "LD_LIBRARY_PATH"] {
+                let var = format!("GTA_MO_STEAM_{key}");
+                match std::env::var_os(key) {
+                    Some(v) => cmd.env(var, v),
+                    None => cmd.env_remove(var),
+                };
+            }
+            cmd.env("GTA_MO_STEAM_RESTORE_LD", "1");
+        }
+        cmd.env_remove("LD_PRELOAD").env_remove("LD_LIBRARY_PATH");
+    }
     if uid != 0 {
         cmd.env("GTA_MO_DROP_UID", uid.to_string())
             .env("GTA_MO_DROP_GID", gid.to_string());
@@ -1209,7 +1265,73 @@ fn cmd_steam(args: LaunchArgs, profile: Option<&str>, redact: bool) -> anyhow::R
 
     if !status.success() {
         let code = status.code().unwrap_or(1);
-        anyhow::bail!("gta-mo steam terminó con error: exit status: {code}");
+        anyhow::bail!("gta-mo {subcommand} terminó con error: exit status: {code}");
     }
     Ok(())
+}
+
+fn cmd_steam(args: LaunchArgs, profile: Option<&str>, redact: bool) -> anyhow::Result<()> {
+    if std::env::var_os("GTA_MO_STEAM_NS").is_some() {
+        return cmd_launch(args, profile, redact);
+    }
+    let forwarded = forwarded_launch_flags(&args, profile, redact);
+    // `umu-run` breaks with Steam's gameoverlayrenderer in LD_PRELOAD.
+    run_in_namespace("steam", forwarded, &[], true, false)
+}
+
+fn cmd_steam_wrap(args: SteamWrapArgs, profile: Option<&str>, redact: bool) -> anyhow::Result<()> {
+    if std::env::var_os("GTA_MO_STEAM_NS").is_some() {
+        let opts = launch_options(&args.launch, profile, redact);
+        return LaunchEngine::steam_wrap(&opts, &args.command, |msg| println!("{msg}"));
+    }
+
+    if args.command.is_empty() {
+        anyhow::bail!(
+            "Falta el comando de Steam. En las Launch Options usa: \
+             `gta-mo steam-wrap [--profile PERFIL] %command%`."
+        );
+    }
+    if args.launch.dry_run {
+        anyhow::bail!("`steam-wrap` no soporta --dry-run.");
+    }
+
+    let forwarded = forwarded_launch_flags(&args.launch, profile, redact);
+    // Keep our own process clean, but hand Steam's loader env to Proton.
+    run_in_namespace("steam-wrap", forwarded, &args.command, true, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn steam_wrap_captures_the_trailing_command() {
+        // `run_in_namespace` inserts `--` before the forwarded command.
+        let cli = Cli::try_parse_from([
+            "gta-mo",
+            "steam-wrap",
+            "--profile",
+            "vanilla",
+            "--",
+            "/steam/proton",
+            "waitforexitandrun",
+            "/games/GTAIV/GTAIV.exe",
+        ])
+        .unwrap();
+        match cli.command.unwrap() {
+            Command::SteamWrap(args) => {
+                assert_eq!(
+                    args.command,
+                    vec![
+                        OsString::from("/steam/proton"),
+                        OsString::from("waitforexitandrun"),
+                        OsString::from("/games/GTAIV/GTAIV.exe"),
+                    ]
+                );
+                assert_eq!(cli.profile.as_deref(), Some("vanilla"));
+            }
+            _ => panic!("se esperaba SteamWrap"),
+        }
+    }
 }

@@ -697,12 +697,13 @@ impl LaunchEngine {
             anyhow::bail!("game_root no es un directorio válido: {}", cfg.game_root);
         }
 
-        let proton_path = PathBuf::from(&cfg.proton_path);
-        if !proton_path.is_dir() {
-            anyhow::bail!(
-                "proton_path no es un directorio válido: {}",
-                cfg.proton_path
-            );
+        let proton_path = cfg.proton_path().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Falta 'proton_path' en la configuración (necesario para lanzar con umu)."
+            )
+        })?;
+        if !Path::new(proton_path).is_dir() {
+            anyhow::bail!("proton_path no es un directorio válido: {proton_path}");
         }
 
         let paths = config::RuntimePaths::from_config(cfg);
@@ -777,7 +778,10 @@ impl LaunchEngine {
         debug: bool,
     ) {
         std::env::set_var("WINEPREFIX", wine_prefix);
-        std::env::set_var("PROTONPATH", &cfg.proton_path);
+        match cfg.proton_path() {
+            Some(p) => std::env::set_var("PROTONPATH", p),
+            None => std::env::remove_var("PROTONPATH"),
+        }
         std::env::set_var("GAMEID", cfg.game_id());
         std::env::set_var(
             "PROTON_USE_WINED3D",
@@ -833,6 +837,7 @@ impl LaunchEngine {
         }
     }
 
+    /// Launches `umu-run <exe>` (the built-in Proton path).
     fn launch_game(
         exe_path: &Path,
         working_dir: &Path,
@@ -840,6 +845,34 @@ impl LaunchEngine {
         timing: &UmuTiming,
         report: bool,
         redact: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let argv = [
+            std::ffi::OsString::from("umu-run"),
+            exe_path.as_os_str().to_os_string(),
+        ];
+        Self::run_program(
+            &argv,
+            working_dir,
+            launch_log,
+            Some(timing),
+            report,
+            redact,
+            "umu-run",
+        )
+    }
+
+    /// Runs an arbitrary command as the real user, dropping privileges when the
+    /// process is uid 0 inside a user namespace (the Steam wrapper). Holds until
+    /// the child exits and reports its exit status.
+    #[allow(clippy::too_many_arguments)]
+    fn run_program(
+        argv: &[std::ffi::OsString],
+        working_dir: &Path,
+        launch_log: Option<&LaunchLog>,
+        timing: Option<&UmuTiming>,
+        report: bool,
+        redact: Option<&str>,
+        label: &str,
     ) -> anyhow::Result<()> {
         let log_path = launch_log.map(|l| l.path().to_path_buf());
         let drop_uid = std::env::var("GTA_MO_DROP_UID")
@@ -854,12 +887,12 @@ impl LaunchEngine {
                 return Err(anyhow::anyhow!(
                     "gta-mo se ejecuta como root real en el namespace inicial; no se puede \
                      'dropear' a un usuario de forma segura. Ejecútalo como tu usuario o a \
-                     través del subcomando `steam` (GTA_MO_DROP_UID no aplica aquí)."
+                     través del subcomando `steam`/`steam-wrap` (GTA_MO_DROP_UID no aplica aquí)."
                 ));
             }
             return match drop_uid {
-                Some(uid) => Self::launch_game_dropped(
-                    exe_path,
+                Some(uid) => Self::run_program_dropped(
+                    argv,
                     working_dir,
                     uid,
                     drop_gid,
@@ -867,6 +900,7 @@ impl LaunchEngine {
                     timing,
                     report,
                     redact,
+                    label,
                 ),
                 None => anyhow::bail!(
                     "gta-mo se ejecuta como root. Define GTA_MO_DROP_UID (y opcionalmente GTA_MO_DROP_GID) para lanzar el juego como usuario."
@@ -874,47 +908,55 @@ impl LaunchEngine {
             };
         }
 
-        Self::launch_game_direct(
-            exe_path,
+        Self::spawn_direct(
+            argv,
             working_dir,
             log_path.as_deref(),
             timing,
             report,
             redact,
+            label,
         )
     }
 
-    /// Runs `umu-run` for `exe`, teeing its stdout/stderr to our own streams and
-    /// (when `log_path` is set) to the launch log file. Reports `⏱ umu responde`
-    /// when the first output line appears.
-    fn run_umu(
-        exe_path: &Path,
+    /// Spawns `argv`, teeing stdout/stderr to our own streams and (when
+    /// `log_path` is set) to the log file. When `timing` is set it also reports
+    /// `⏱ umu responde` on the first output line.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_streamed(
+        argv: &[std::ffi::OsString],
         working_dir: &Path,
         log_path: Option<&Path>,
-        timing: &UmuTiming,
+        timing: Option<&UmuTiming>,
         report: bool,
         redact: Option<&str>,
     ) -> std::io::Result<std::process::ExitStatus> {
-        let mut cmd = std::process::Command::new("umu-run");
-        cmd.arg(exe_path).current_dir(working_dir);
+        let (program, args) = argv
+            .split_first()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "argv vacío"))?;
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).current_dir(working_dir);
 
         let Some(path) = log_path else {
-            timing.set_spawn(Instant::now());
+            if let Some(t) = timing {
+                t.set_spawn(Instant::now());
+            }
             return cmd.status();
         };
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let spawn_at = Instant::now();
         let mut child = cmd.spawn()?;
-        timing.set_spawn(spawn_at);
-        Self::append_log(path, &format!("PID de umu: {}", child.id()));
+        if let Some(t) = timing {
+            t.set_spawn(spawn_at);
+        }
+        Self::append_log(path, &format!("PID: {}", child.id()));
 
         // Emit "umu responde" once, on the first line from either stream.
-        let first_emitted = Arc::new(AtomicBool::new(false));
-        let on_first: Arc<dyn Fn() + Send + Sync> = {
-            let first_emitted = first_emitted.clone();
+        let on_first = timing.map(|_| {
+            let first_emitted = Arc::new(AtomicBool::new(false));
             let log_path = path.to_path_buf();
-            Arc::new(move || {
+            let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 if first_emitted.swap(true, Ordering::Relaxed) {
                     return;
                 }
@@ -929,8 +971,9 @@ impl LaunchEngine {
                 {
                     let _ = writeln!(f, "{msg}");
                 }
-            })
-        };
+            });
+            cb
+        });
         let redact = redact.map(str::to_string);
 
         let mut handles = Vec::new();
@@ -939,7 +982,7 @@ impl LaunchEngine {
                 out,
                 path,
                 false,
-                Some(on_first.clone()),
+                on_first.clone(),
                 Some(spawn_at),
                 redact.clone(),
             ));
@@ -949,7 +992,7 @@ impl LaunchEngine {
                 err,
                 path,
                 true,
-                Some(on_first.clone()),
+                on_first,
                 Some(spawn_at),
                 redact,
             ));
@@ -1002,54 +1045,59 @@ impl LaunchEngine {
         }
     }
 
-    fn launch_game_direct(
-        exe_path: &Path,
+    fn spawn_direct(
+        argv: &[std::ffi::OsString],
         working_dir: &Path,
         log_path: Option<&Path>,
-        timing: &UmuTiming,
+        timing: Option<&UmuTiming>,
         report: bool,
         redact: Option<&str>,
+        label: &str,
     ) -> anyhow::Result<()> {
-        let status = Self::run_umu(exe_path, working_dir, log_path, timing, report, redact)
-            .map_err(|e| anyhow::anyhow!("Error al ejecutar umu-run: {e}"))?;
+        let status = Self::spawn_streamed(argv, working_dir, log_path, timing, report, redact)
+            .map_err(|e| anyhow::anyhow!("Error al ejecutar {label}: {e}"))?;
 
         if !status.success() {
-            anyhow::bail!("umu-run terminó con error: {status}");
+            anyhow::bail!("{label} terminó con error: {status}");
         }
 
         Ok(())
     }
 
     // Cuando gta-mo corre como root dentro de un user namespace (lanzado por
-    // el wrapper de Steam), umu-run se niega a arrancar con euid 0. Este hijo
-    // entra en un user namespace anidado que mapea el uid original y luego
+    // el wrapper de Steam), Proton/umu se niega a arrancar con euid 0. Este
+    // hijo entra en un user namespace anidado que mapea el uid original y luego
     // ejecuta el juego como usuario, sin perder el montaje del overlay.
     #[allow(clippy::too_many_arguments)]
-    fn launch_game_dropped(
-        exe_path: &Path,
+    fn run_program_dropped(
+        argv: &[std::ffi::OsString],
         working_dir: &Path,
         uid: u32,
         gid: Option<u32>,
         log_path: Option<&Path>,
-        timing: &UmuTiming,
+        timing: Option<&UmuTiming>,
         report: bool,
         redact: Option<&str>,
+        label: &str,
     ) -> anyhow::Result<()> {
         // uid/GID del usuario real. El gid por defecto NO es el uid: usa el
         // grupo primario del usuario cuando se puede resolver.
         let gid = gid
             .or_else(|| Self::primary_gid_for_uid(uid))
             .unwrap_or(uid);
-        // The child forks before spawning umu, so record the start in the parent
-        // (the watcher lives here); the child's own timing is not visible to it.
-        timing.set_spawn(Instant::now());
+        // The child forks before spawning the program, so record the start in
+        // the parent (the watcher lives here); the child's own timing is not
+        // visible to it.
+        if let Some(t) = timing {
+            t.set_spawn(Instant::now());
+        }
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             anyhow::bail!("fork falló: {}", std::io::Error::last_os_error());
         }
         if pid == 0 {
-            let code = Self::drop_and_run_game(
-                exe_path,
+            let code = Self::drop_and_run(
+                argv,
                 working_dir,
                 uid,
                 gid,
@@ -1057,6 +1105,7 @@ impl LaunchEngine {
                 timing,
                 report,
                 redact,
+                label,
             );
             std::process::exit(code);
         }
@@ -1079,59 +1128,181 @@ impl LaunchEngine {
             if code == 0 {
                 return Ok(());
             }
-            anyhow::bail!("umu-run terminó con error: exit status: {code}");
+            anyhow::bail!("{label} terminó con error: exit status: {code}");
         }
         if libc::WIFSIGNALED(status) {
-            anyhow::bail!("umu-run terminó por señal: {}", libc::WTERMSIG(status));
+            anyhow::bail!("{label} terminó por señal: {}", libc::WTERMSIG(status));
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn drop_and_run_game(
-        exe_path: &Path,
+    fn drop_and_run(
+        argv: &[std::ffi::OsString],
         working_dir: &Path,
         uid: u32,
         gid: u32,
         log_path: Option<&Path>,
-        timing: &UmuTiming,
+        timing: Option<&UmuTiming>,
         report: bool,
         redact: Option<&str>,
+        label: &str,
     ) -> i32 {
+        if Self::enter_dropped_userns(uid, gid).is_err() {
+            return 1;
+        }
+        match Self::spawn_streamed(argv, working_dir, log_path, timing, report, redact) {
+            Ok(s) if s.success() => 0,
+            Ok(s) => s.code().unwrap_or(1),
+            Err(e) => {
+                eprintln!("Error al ejecutar {label}: {e}");
+                1
+            }
+        }
+    }
+
+    /// Enters a nested user namespace mapping `uid`/`gid` and switches to them,
+    /// so the process runs as the real user while keeping the parent's mount
+    /// namespace (and therefore the overlay mount) visible.
+    fn enter_dropped_userns(uid: u32, gid: u32) -> Result<(), ()> {
         if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
             eprintln!(
                 "gta-mo: unshare(CLONE_NEWUSER) falló: {}",
                 std::io::Error::last_os_error()
             );
-            return 1;
+            return Err(());
         }
         // Requerido para poder escribir gid_map sin CAP_SETGID en el namespace
         // padre. Falla con EPERM si ya está denegado: lo ignoramos.
         let _ = std::fs::write("/proc/self/setgroups", "deny");
         if let Err(e) = std::fs::write("/proc/self/uid_map", format!("{uid} 0 1")) {
             eprintln!("gta-mo: no se pudo escribir /proc/self/uid_map: {e}");
-            return 1;
+            return Err(());
         }
         if let Err(e) = std::fs::write("/proc/self/gid_map", format!("{gid} 0 1")) {
             eprintln!("gta-mo: no se pudo escribir /proc/self/gid_map: {e}");
-            return 1;
+            return Err(());
         }
         if unsafe { libc::setgid(gid as libc::gid_t) } != 0 {
             eprintln!("gta-mo: setgid falló: {}", std::io::Error::last_os_error());
-            return 1;
+            return Err(());
         }
         if unsafe { libc::setuid(uid as libc::uid_t) } != 0 {
             eprintln!("gta-mo: setuid falló: {}", std::io::Error::last_os_error());
-            return 1;
+            return Err(());
         }
-        match Self::run_umu(exe_path, working_dir, log_path, timing, report, redact) {
-            Ok(s) if s.success() => 0,
-            Ok(s) => s.code().unwrap_or(1),
-            Err(e) => {
-                eprintln!("Error al ejecutar umu-run: {e}");
-                1
+        Ok(())
+    }
+
+    /// Steam path: forks, drops to the real user and **execs** the command in
+    /// the child, so the child process *is* Proton. This keeps the wrapper's
+    /// process tree shallow (Steam/cancellation signals reach the game) while
+    /// the parent waits and then tears down the overlay.
+    fn run_program_exec(
+        argv: &[std::ffi::OsString],
+        working_dir: &Path,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        if argv.is_empty() {
+            anyhow::bail!("comando vacío");
+        }
+        let drop_uid = std::env::var("GTA_MO_DROP_UID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+        let drop_gid = std::env::var("GTA_MO_DROP_GID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok());
+
+        let dropped = if unsafe { libc::geteuid() } == 0 {
+            if Self::zero_maps_to_zero_in_initial_ns() {
+                anyhow::bail!(
+                    "gta-mo se ejecuta como root real en el namespace inicial; ejecútalo \
+                     a través del subcomando `steam-wrap`."
+                );
+            }
+            let uid = drop_uid.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "gta-mo se ejecuta como root. Define GTA_MO_DROP_UID para lanzar como usuario."
+                )
+            })?;
+            let gid = drop_gid
+                .or_else(|| Self::primary_gid_for_uid(uid))
+                .unwrap_or(uid);
+            Some((uid, gid))
+        } else {
+            None
+        };
+
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            anyhow::bail!("fork falló: {}", std::io::Error::last_os_error());
+        }
+        if pid == 0 {
+            let code = Self::exec_after_drop(argv, working_dir, dropped, label);
+            std::process::exit(code);
+        }
+
+        let mut status: libc::c_int = 0;
+        loop {
+            let r = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if r < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    // Cancel signal: the child already exec'd the game, so this
+                    // stops it directly.
+                    if canceled() {
+                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                    }
+                    continue;
+                }
+                anyhow::bail!("waitpid falló: {e}");
+            }
+            break;
+        }
+
+        if libc::WIFEXITED(status) {
+            let code = libc::WEXITSTATUS(status);
+            if code == 0 {
+                return Ok(());
+            }
+            anyhow::bail!("{label} terminó con error: exit status: {code}");
+        }
+        if libc::WIFSIGNALED(status) {
+            anyhow::bail!("{label} terminó por señal: {}", libc::WTERMSIG(status));
+        }
+        Ok(())
+    }
+
+    fn exec_after_drop(
+        argv: &[std::ffi::OsString],
+        working_dir: &Path,
+        dropped: Option<(u32, u32)>,
+        label: &str,
+    ) -> i32 {
+        use std::os::unix::process::CommandExt;
+        if let Some((uid, gid)) = dropped {
+            if Self::enter_dropped_userns(uid, gid).is_err() {
+                return 1;
             }
         }
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..]).current_dir(working_dir);
+        // Restore the loader environment Steam gave to `%command%` (the wrapper
+        // itself ran without it so the mount tools use the system libraries).
+        if std::env::var_os("GTA_MO_STEAM_RESTORE_LD").is_some() {
+            for key in ["LD_PRELOAD", "LD_LIBRARY_PATH"] {
+                let saved = format!("GTA_MO_STEAM_{key}");
+                match std::env::var_os(&saved) {
+                    Some(v) => cmd.env(key, v),
+                    None => cmd.env_remove(key),
+                };
+                cmd.env_remove(&saved);
+            }
+            cmd.env_remove("GTA_MO_STEAM_RESTORE_LD");
+        }
+        let err = cmd.exec();
+        eprintln!("Error al ejecutar {label}: {err}");
+        1
     }
 
     fn resolve_preload_mode(cfg: &config::Config, opts: &LaunchOptions) -> PreloadMode {
@@ -1318,11 +1489,11 @@ impl LaunchEngine {
         let materialize = opts
             .prefix_ram_proton
             .unwrap_or_else(|| boot.cfg.prefix_ram_proton());
-        let proton_path = PathBuf::from(&boot.cfg.proton_path);
+        let proton_path = boot.cfg.proton_path().map(PathBuf::from);
         let prepared_prefix = crate::prefix_ram::PreparedPrefix::prepare(
             &boot.paths.wine_prefix,
             prefix_ram,
-            Some(&proton_path),
+            proton_path.as_deref(),
             materialize,
         );
         let prep = prepared_prefix.report();
@@ -1400,15 +1571,17 @@ impl LaunchEngine {
                 .preload_proton
                 .unwrap_or_else(|| boot.cfg.preload_proton())
         {
-            let files = proton_path.join("files");
-            let root = if files.is_dir() {
-                files
-            } else {
-                proton_path.clone()
-            };
-            if let Some(p) = preload::Preload::spawn_tree(&root, preload_stop.clone()) {
-                Self::emit(launch_log, log, "Prefetch de Proton en segundo plano.");
-                prefetchers.push(p);
+            if let Some(proton_path) = &proton_path {
+                let files = proton_path.join("files");
+                let root = if files.is_dir() {
+                    files
+                } else {
+                    proton_path.clone()
+                };
+                if let Some(p) = preload::Preload::spawn_tree(&root, preload_stop.clone()) {
+                    Self::emit(launch_log, log, "Prefetch de Proton en segundo plano.");
+                    prefetchers.push(p);
+                }
             }
         }
         if !mode.is_off()
@@ -1583,12 +1756,16 @@ impl LaunchEngine {
                     ));
                     l.write(&format!("game_root: {}", boot.cfg.game_root));
                     l.write(&format!("game_exe: {}", boot.cfg.game_exe()));
-                    let proton = Path::new(&boot.cfg.proton_path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&boot.cfg.proton_path);
-                    l.write(&format!("proton: {proton}"));
-                    l.write(&format!("proton_path: {}", boot.cfg.proton_path));
+                    if let Some(proton_path) = boot.cfg.proton_path() {
+                        let proton = Path::new(proton_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(proton_path);
+                        l.write(&format!("proton: {proton}"));
+                        l.write(&format!("proton_path: {proton_path}"));
+                    } else {
+                        l.write("proton: (gestionado por Steam)");
+                    }
                     l.write("");
                     l.write(&format!(
                         "config: {}",
@@ -1717,6 +1894,197 @@ impl LaunchEngine {
         Ok(LaunchResult { log: String::new() })
     }
 
+    /// Steam mount-only mode (`gta-mo steam-wrap ... %command%`).
+    ///
+    /// Mounts the profile's overlay **over the real game directory** (the one
+    /// Steam executes) using a bind of that same directory as the vanilla lower
+    /// layer, then runs Steam's `%command%` unchanged. Proton, the Wine prefix
+    /// (`compatdata`) and the Steam runtime stay fully managed by Steam.
+    pub fn steam_wrap(
+        opts: &LaunchOptions,
+        command: &[std::ffi::OsString],
+        mut log: impl FnMut(&str),
+    ) -> anyhow::Result<()> {
+        if command.is_empty() {
+            anyhow::bail!(
+                "No se recibió el comando de Steam. En las Launch Options usa: \
+                 `gta-mo steam-wrap [--profile PERFIL] %command%`."
+            );
+        }
+        install_cancel_handler();
+        let boot = Self::bootstrap(opts)?;
+        Self::check_overlay_deps()?;
+
+        if !Path::new(&boot.cfg.game_root).is_dir() {
+            anyhow::bail!(
+                "game_root no es un directorio válido: {}",
+                boot.cfg.game_root
+            );
+        }
+
+        let target = boot
+            .cfg
+            .steam_game_dir()
+            .unwrap_or_else(|| boot.paths.base_game.clone());
+        let target = std::fs::canonicalize(&target).map_err(|e| {
+            anyhow::anyhow!(
+                "steam_game_dir no existe o no es accesible ({}): {e}",
+                target.display()
+            )
+        })?;
+        if !target.is_dir() {
+            anyhow::bail!("steam_game_dir no es un directorio: {}", target.display());
+        }
+        if !crate::meta::overlay_safe_path(&target) {
+            anyhow::bail!(
+                "La ruta del juego contiene ',' o ':' y no se puede usar en el overlay: {}",
+                target.display()
+            );
+        }
+
+        let prepared = Self::plan(&boot, opts, false)?;
+
+        let launch_log = match LaunchLog::create_kind(
+            &prepared.ppaths.log_dir,
+            "steam",
+            "lanzamiento (Steam)",
+            redact_target(opts.redact),
+        ) {
+            Ok(l) => {
+                l.write(&format!(
+                    "perfil: {} (slug: {})",
+                    prepared.profile.name, prepared.profile.slug
+                ));
+                l.write(&format!("game_root: {}", boot.cfg.game_root));
+                l.write(&format!("game_dir: {}", target.display()));
+                l.write(&format!("game_exe: {}", boot.cfg.game_exe()));
+                l.write("proton: (gestionado por Steam)");
+                let cmdline: Vec<String> = command
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                l.write(&format!("comando: {}", cmdline.join(" ")));
+                l.write("");
+                l.write(&format!(
+                    "config: {}",
+                    Self::config_summary(&boot.cfg, opts)
+                ));
+                Some(l)
+            }
+            Err(e) => {
+                crate::log::warn(format!("No se pudo crear el log de lanzamiento: {e}"));
+                None
+            }
+        };
+
+        // 1) Bind the real game dir: it becomes the vanilla lower layer while
+        //    the overlay is mounted on top of it (overlayfs must not use the
+        //    mount point itself as a lower layer).
+        let view = boot.paths.steam_base_view();
+        // Guard against a game_root living inside the Steam game dir: the
+        // overlay over `target` would hide the bind view and recurse.
+        if let Ok(game_root) = std::fs::canonicalize(&boot.cfg.game_root) {
+            if game_root.join("run/steam-base").starts_with(&target) {
+                anyhow::bail!(
+                    "game_root ('{}') no puede estar dentro de steam_game_dir ('{}'): \
+                     la vista bind quedaría oculta por el montaje.",
+                    game_root.display(),
+                    target.display()
+                );
+            }
+        }
+        overlay::bind_mount(&target, &view)?;
+
+        // 2) Mount the overlay over the directory Steam actually executes.
+        let mut layers = Self::mod_layer_dirs(
+            &boot.paths.mods_dir,
+            &prepared.resolved,
+            &prepared.options_by_folder,
+            &prepared.mod_paths,
+        );
+        layers.push(view.clone());
+        let lowerdir = layers
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        if !crate::meta::overlay_safe_path(&view) {
+            overlay::unbind(&view);
+            anyhow::bail!(
+                "La vista bind contiene ',' o ':' y no se puede usar en el overlay: {}",
+                view.display()
+            );
+        }
+        let ov = match overlay::OverlayMount::mount_at_target(
+            &lowerdir,
+            &prepared.ppaths.upper,
+            &prepared.ppaths.work,
+            &target,
+        ) {
+            Ok(ov) => ov,
+            Err(e) => {
+                overlay::unbind(&view);
+                return Err(e);
+            }
+        };
+
+        // 3) Let Steam own WINEPREFIX/PROTONPATH/GAMEID/STEAM_COMPAT_*.
+        Self::setup_steam_env(opts.debug, &prepared.ppaths.log_dir);
+
+        let msg = format!(
+            "Overlay montado sobre '{}'. Ejecutando el comando de Steam (perfil '{}')...",
+            target.display(),
+            prepared.profile.name
+        );
+        log(&msg);
+        if let Some(l) = &launch_log {
+            l.write(&msg);
+        }
+
+        let started = Instant::now();
+        let result = Self::run_program_exec(command, &target, "el comando de Steam");
+        let session = started.elapsed();
+
+        if !canceled() && session.as_secs() >= 5 {
+            if let Err(e) =
+                db::add_played_seconds(&boot.conn, prepared.profile.id, session.as_secs() as i64)
+            {
+                crate::log::warn(format!("No se pudo registrar el tiempo jugado: {e}"));
+            }
+        }
+
+        drop(ov);
+        overlay::unbind(&view);
+
+        let outcome = if canceled() {
+            "cancelado".to_string()
+        } else {
+            match &result {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("error: {e:#}"),
+            }
+        };
+        if let Some(l) = &launch_log {
+            l.write(&format!("resultado: {outcome}"));
+        }
+        write_fin(launch_log.as_ref());
+        result
+    }
+
+    /// Minimal environment for the Steam-managed path: never override the
+    /// Wine/Proton variables (Steam sets them), only enable verbose logs when
+    /// `--debug` was requested.
+    fn setup_steam_env(debug: bool, log_dir: &Path) {
+        std::fs::create_dir_all(log_dir).ok();
+        if debug {
+            std::env::set_var("PROTON_LOG", "1");
+            std::env::set_var("PROTON_LOG_DIR", log_dir);
+            std::env::set_var("DXVK_LOG_PATH", log_dir);
+            std::env::set_var("DXVK_LOG_LEVEL", "debug");
+            std::env::set_var("WINEDEBUG", "+loaddll");
+        }
+    }
+
     /// Warms the page cache for the active profile without launching (used by
     /// `gta-mo preload`).
     pub fn preload(opts: &LaunchOptions, mut log: impl FnMut(&str)) -> anyhow::Result<String> {
@@ -1807,11 +2175,11 @@ impl LaunchEngine {
         let mut tmpfs_ready = false;
         let mut prefix_elapsed = Duration::ZERO;
         if prefix_ram {
-            let proton = PathBuf::from(&boot.cfg.proton_path);
+            let proton = boot.cfg.proton_path().map(PathBuf::from);
             let pf = crate::prefix_ram::PreparedPrefix::prepare(
                 &boot.paths.wine_prefix,
                 true,
-                Some(&proton),
+                proton.as_deref(),
                 materialize,
             );
             let r = pf.report();
@@ -1861,18 +2229,20 @@ impl LaunchEngine {
         }
 
         if do_proton {
-            let files = PathBuf::from(&boot.cfg.proton_path).join("files");
-            let root = if files.is_dir() {
-                files
-            } else {
-                PathBuf::from(&boot.cfg.proton_path)
-            };
-            let s = preload::warm_root(&root, stop);
-            emit(&format!(
-                "Proton prefetch: {} archivo(s), {:.0} MiB.",
-                s.files,
-                s.bytes as f64 / 1_048_576.0
-            ));
+            if let Some(proton) = boot.cfg.proton_path() {
+                let files = PathBuf::from(proton).join("files");
+                let root = if files.is_dir() {
+                    files
+                } else {
+                    PathBuf::from(proton)
+                };
+                let s = preload::warm_root(&root, stop);
+                emit(&format!(
+                    "Proton prefetch: {} archivo(s), {:.0} MiB.",
+                    s.files,
+                    s.bytes as f64 / 1_048_576.0
+                ));
+            }
         }
         if do_steamrt {
             if let Some(root) = steamrt_dir() {
@@ -2442,7 +2812,10 @@ impl LaunchEngine {
             "WINEPREFIX:                {}\n",
             paths.wine_prefix.display()
         ));
-        out.push_str(&format!("PROTONPATH:                {}\n", cfg.proton_path));
+        out.push_str(&format!(
+            "PROTONPATH:                {}\n",
+            cfg.proton_path().unwrap_or("(gestionado por Steam)")
+        ));
         out.push_str(&format!("GAMEID:                    {}\n", cfg.game_id()));
         out.push_str(&format!("GAME_EXE:                  {}\n", cfg.game_exe()));
         out.push_str(&format!(
@@ -2569,7 +2942,8 @@ mod tests {
     fn base_config() -> Config {
         Config {
             game_root: "/tmp".into(),
-            proton_path: "/tmp".into(),
+            proton_path: Some("/tmp".into()),
+            steam_game_dir: None,
             game: None,
             game_id: None,
             game_exe: None,

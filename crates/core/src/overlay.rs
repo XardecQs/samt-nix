@@ -1,3 +1,4 @@
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -58,6 +59,22 @@ impl OverlayMount {
             }
         }
 
+        Self::do_mount(lowerdir, upper, work, merged)
+    }
+
+    /// Mounts the overlay **over an existing directory** (the real game dir
+    /// Steam launches from) without treating it as a previous overlay to tear
+    /// down. Used by `steam-wrap`.
+    pub fn mount_at_target(
+        lowerdir: &str,
+        upper: &Path,
+        work: &Path,
+        target: &Path,
+    ) -> anyhow::Result<Self> {
+        Self::do_mount(lowerdir, upper, work, target)
+    }
+
+    fn do_mount(lowerdir: &str, upper: &Path, work: &Path, merged: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(upper)?;
         std::fs::create_dir_all(work)?;
         std::fs::create_dir_all(merged)?;
@@ -191,6 +208,45 @@ impl OverlayMount {
             }
         }
         false
+    }
+}
+
+/// Bind-mounts `src` at `dst` (recursively) so the real game directory can be
+/// used as the vanilla lower layer while the overlay is mounted on top of it.
+/// Must run inside a user/mount namespace that grants `CAP_SYS_ADMIN`.
+pub fn bind_mount(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    let c_src = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|e| anyhow::anyhow!("ruta de origen inválida: {e}"))?;
+    let c_dst = std::ffi::CString::new(dst.as_os_str().as_bytes())
+        .map_err(|e| anyhow::anyhow!("ruta de destino inválida: {e}"))?;
+    let rc = unsafe {
+        libc::mount(
+            c_src.as_ptr(),
+            c_dst.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_REC,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        anyhow::bail!(
+            "No se pudo bind-mountear '{}' en '{}': {}",
+            src.display(),
+            dst.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
+
+/// Lazily unmounts a bind created by [`bind_mount`] (best-effort).
+pub fn unbind(dst: &Path) {
+    let Ok(c_dst) = std::ffi::CString::new(dst.as_os_str().as_bytes()) else {
+        return;
+    };
+    unsafe {
+        libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
     }
 }
 

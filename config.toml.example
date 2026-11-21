@@ -10,7 +10,15 @@
 # The database lives at $GTA_MO_DB or $XDG_DATA_HOME/gta-mo/organizer.db.
 
 game_root = "/home/user/Games/GTA_SA"
+# Proton install for the built-in `umu-run` path. Unused (and optional) when
+# Steam manages Proton through `gta-mo steam-wrap`.
 proton_path = "/home/user/.steam/root/compatibilitytools.d/GE-Proton11-1"
+
+# Steam mount-only mode (`gta-mo steam-wrap ... %command%`).
+# Real game directory Steam executes; the overlay is mounted on top of it using
+# a bind of the same directory as the vanilla lower layer. When unset it falls
+# back to `game_root/base` (useful to try the mode with a standalone GTA SA).
+# steam_game_dir = "/storage/lab-hdd/Steam/steamapps/common/Grand Theft Auto IV/GTAIV"
 
 # Optional settings (defaults shown):
 # game = "gta_sa"                    # game profile (see crates/core/src/games.rs)

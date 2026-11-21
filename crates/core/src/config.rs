@@ -4,7 +4,14 @@ use std::path::PathBuf;
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Config {
     pub game_root: String,
-    pub proton_path: String,
+    /// Proton install used by the built-in `umu-run` launch path. Unused (and
+    /// optional) when Steam manages Proton via `steam-wrap`.
+    pub proton_path: Option<String>,
+    /// Real game directory that Steam launches from (its `%command%` target).
+    /// `steam-wrap` overlays this directory (using a bind of the same as the
+    /// vanilla lower layer) instead of `game_root/base`. Defaults to
+    /// `game_root/base` when unset.
+    pub steam_game_dir: Option<String>,
     /// Game key (see `games::ALL`); defaults to `gta_sa`.
     pub game: Option<String>,
     pub game_id: Option<String>,
@@ -63,6 +70,19 @@ impl Config {
 
     pub fn game_exe(&self) -> &str {
         self.game_exe.as_deref().unwrap_or(self.game_spec().exe)
+    }
+
+    /// Proton install for the `umu-run` launch path, if configured.
+    pub fn proton_path(&self) -> Option<&str> {
+        self.proton_path.as_deref().filter(|p| !p.is_empty())
+    }
+
+    /// Real directory Steam runs the game from (`steam-wrap`), if configured.
+    pub fn steam_game_dir(&self) -> Option<PathBuf> {
+        self.steam_game_dir
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
     }
 
     pub fn proton_use_wined3d(&self) -> bool {
@@ -173,6 +193,15 @@ impl RuntimePaths {
         }
     }
 
+    /// Stable mount point for the read-only bind of the real game directory
+    /// that `steam-wrap` uses as the vanilla lower layer.
+    pub fn steam_base_view(&self) -> PathBuf {
+        self.base_game
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("run/steam-base")
+    }
+
     pub fn profile_paths(&self, slug: &str) -> ProfilePaths {
         let base = self.profiles_root.join(slug);
         ProfilePaths {
@@ -275,4 +304,48 @@ pub fn load_config() -> anyhow::Result<Config> {
     let config: Config = toml::from_str(&content)?;
 
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(toml_str: &str) -> Config {
+        toml::from_str(toml_str).unwrap()
+    }
+
+    #[test]
+    fn steam_game_dir_and_proton_path_are_optional() {
+        let c = parse("game_root = \"/games/gta\"\n");
+        assert!(c.proton_path().is_none());
+        assert!(c.steam_game_dir().is_none());
+
+        let c = parse(
+            "game_root = \"/games/gta\"\n\
+             steam_game_dir = \"/steam/GTAIV\"\n",
+        );
+        assert_eq!(
+            c.steam_game_dir().as_deref(),
+            Some(std::path::Path::new("/steam/GTAIV"))
+        );
+
+        // Empty strings are treated as "not configured".
+        let c = parse(
+            "game_root = \"/games/gta\"\n\
+             proton_path = \"\"\n\
+             steam_game_dir = \"\"\n",
+        );
+        assert!(c.proton_path().is_none());
+        assert!(c.steam_game_dir().is_none());
+    }
+
+    #[test]
+    fn steam_base_view_lives_under_game_root() {
+        let c = parse("game_root = \"/games/gta\"\n");
+        let paths = RuntimePaths::from_config(&c);
+        assert_eq!(
+            paths.steam_base_view(),
+            std::path::Path::new("/games/gta/run/steam-base")
+        );
+    }
 }
